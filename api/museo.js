@@ -75,12 +75,25 @@ module.exports = async (req, res) => {
       const jugadas = fila ? fila.jugadas : 0;
       if (jugadas >= max) return res.status(200).json({ success: false, limite: true, error: 'Ya usaste tus ' + max + ' jugadas de hoy. Vuelve mañana.' });
 
-      // ¿Ya ganó alguna vez? Un premio por persona.
+      // ¿Ya ganó alguna vez? Un premio por persona (cualquier premio).
       const { data: yaGano } = await supabase.from('milionari_slot_codigos').select('code').eq('quien', quien).limit(1);
-      let gano = !(yaGano && yaGano.length) && (crypto.randomInt(0, 10000) < prob * 100);
-      let code = null;
+      // La probabilidad total sigue siendo SLOT_WIN_CHANCE; se reparte entre los premios
+      // (jackpot 20 %, 3 gorras 15 %, 10 % y envío gratis). El tipo se reconoce por el prefijo del código.
+      const PREMIOS = [
+        { tipo: 'jackpot', peso: 20, pct: pct, prefijo: 'SUERTE-' },
+        { tipo: 'gorra', peso: 20, pct: 15, prefijo: 'GORRA15-' },
+        { tipo: 'diez', peso: 30, pct: 10, prefijo: 'MILI10-' },
+        { tipo: 'envio', peso: 30, pct: 0, prefijo: 'ENVIO-' }
+      ];
+      const tiro = crypto.randomInt(0, 10000);
+      let gano = !(yaGano && yaGano.length) && (tiro < prob * 100);
+      let code = null, premio = null;
       if (gano) {
-        const { data: libres } = await supabase.from('milionari_slot_codigos').select('code').is('entregado_at', null).limit(5);
+        let acum = 0;
+        const punto = tiro / (prob * 100) * 100; // 0..100 dentro de la franja ganadora
+        premio = PREMIOS[PREMIOS.length - 1];
+        for (const p of PREMIOS) { acum += p.peso; if (punto < acum) { premio = p; break; } }
+        const { data: libres } = await supabase.from('milionari_slot_codigos').select('code').is('entregado_at', null).like('code', premio.prefijo + '%').limit(5);
         for (const c of (libres || [])) {
           const { data: tomado } = await supabase.from('milionari_slot_codigos')
             .update({ entregado_at: new Date().toISOString(), quien })
@@ -93,7 +106,7 @@ module.exports = async (req, res) => {
       if (fila) await supabase.from('milionari_slot_jugadas').update({ jugadas: jugadas + 1 }).eq('quien', quien).eq('dia', dia);
       else await supabase.from('milionari_slot_jugadas').insert({ quien, dia, jugadas: 1 });
 
-      return res.status(200).json({ success: true, gano, code, pct: gano ? pct : undefined, restantes: max - jugadas - 1 });
+      return res.status(200).json({ success: true, gano, code, tipo: gano ? premio.tipo : undefined, pct: gano ? premio.pct : undefined, restantes: max - jugadas - 1 });
     }
 
     if (action === 'ceo') {

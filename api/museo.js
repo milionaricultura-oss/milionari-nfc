@@ -10,6 +10,9 @@
 //        cuenta las jugadas del día y entrega un código de descuento único de un solo uso
 //        (tabla milionari_slot_codigos). Variables: SLOT_WIN_CHANCE (% , por defecto 2),
 //        SLOT_MAX_PLAYS (por día, por defecto 7), SLOT_DISCOUNT_PCT (por defecto 20).
+//   POST {action:'battle_score', score, wave, name} -> MILIONARI BATTLE ROYALE: guarda el puntaje de
+//        la partida (tabla milionari_battle_puntajes) y devuelve el top de la semana y tu puesto.
+//   POST {action:'battle_top'}    -> solo el top de la semana (lunes a domingo, hora de Bogotá).
 const crypto = require('crypto');
 const { createClient } = require('@supabase/supabase-js');
 const { verifyToken, tokenFromRequest } = require('../lib/session');
@@ -36,6 +39,21 @@ function jugador(req, ses) {
 }
 function hoyBogota() {
   return new Date(Date.now() - 5 * 3600 * 1000).toISOString().slice(0, 10);
+}
+// Lunes de la semana actual (hora de Bogotá), para el ranking semanal.
+function semanaBogota() {
+  const d = new Date(Date.now() - 5 * 3600 * 1000);
+  const dow = (d.getUTCDay() + 6) % 7; // 0 = lunes
+  d.setUTCDate(d.getUTCDate() - dow);
+  return d.toISOString().slice(0, 10);
+}
+// Top de la semana: el mejor puntaje de cada jugador, de mayor a menor.
+async function topSemana(semana, quien) {
+  const { data } = await supabase.from('milionari_battle_puntajes').select('quien,nombre,puntaje').eq('semana', semana).order('puntaje', { ascending: false }).limit(1000);
+  const vistos = new Set(), lista = [];
+  for (const f of (data || [])) { if (vistos.has(f.quien)) continue; vistos.add(f.quien); lista.push(f); }
+  const rank = quien ? lista.findIndex(f => f.quien === quien) + 1 : 0;
+  return { top: lista.slice(0, 10).map(f => ({ name: f.nombre, score: f.puntaje })), rank: rank || null };
 }
 
 module.exports = async (req, res) => {
@@ -107,6 +125,26 @@ module.exports = async (req, res) => {
       else await supabase.from('milionari_slot_jugadas').insert({ quien, dia, jugadas: 1 });
 
       return res.status(200).json({ success: true, gano, code, tipo: gano ? premio.tipo : undefined, pct: gano ? premio.pct : undefined, restantes: max - jugadas - 1 });
+    }
+
+    if (action === 'battle_score' || action === 'battle_top') {
+      const ses = verifyToken(tokenFromRequest(req));
+      const quien = jugador(req, ses);
+      const semana = semanaBogota();
+      if (action === 'battle_score') {
+        const b = req.body || {};
+        const wave = Math.max(1, Math.min(300, Math.round(num(b.wave, 1))));
+        const score = Math.max(0, Math.round(num(b.score, 0)));
+        // Tope de puntaje posible para esa oleada (evita puntajes inventados).
+        if (score > 2000 * wave * wave + 8000 * wave) return res.status(200).json({ success: false, error: 'Puntaje no válido' });
+        // Máximo una partida guardada cada 20 segundos por jugador.
+        const { data: ult } = await supabase.from('milionari_battle_puntajes').select('created_at').eq('quien', quien).order('created_at', { ascending: false }).limit(1);
+        const reciente = ult && ult.length && (Date.now() - new Date(ult[0].created_at).getTime() < 20000);
+        const nombre = String(b.name || '').toUpperCase().replace(/[^A-Z0-9ÁÉÍÓÚÑ_ .-]/g, '').trim().slice(0, 14) || 'JUGADOR';
+        if (!reciente && score > 0) await supabase.from('milionari_battle_puntajes').insert({ quien, nombre, puntaje: score, oleada: wave, semana });
+      }
+      const r = await topSemana(semana, quien);
+      return res.status(200).json({ success: true, top: r.top, rank: r.rank, semana });
     }
 
     if (action === 'ceo') {

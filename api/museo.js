@@ -13,6 +13,10 @@
 //   POST {action:'battle_score', score, wave, name} -> MILIONARI BATTLE ROYALE: guarda el puntaje de
 //        la partida (tabla milionari_battle_puntajes) y devuelve el top de la semana y tu puesto.
 //   POST {action:'battle_top'}    -> solo el top de la semana (lunes a domingo, hora de Bogotá).
+//   POST {action:'battle_me'}     -> (con sesión de Mi Cuenta) progreso guardado del jugador (tabla
+//        milionari_battle_progreso), sus gorras registradas (para las armas exclusivas) y, si quedó en el
+//        top 3 de la semana pasada, su código de 15 % (tabla milionari_battle_codigos, uno por semana).
+//   POST {action:'battle_sync', progreso} -> (con sesión) guarda el progreso (monedas, nivel, apariencias).
 const crypto = require('crypto');
 const { createClient } = require('@supabase/supabase-js');
 const { verifyToken, tokenFromRequest } = require('../lib/session');
@@ -54,6 +58,21 @@ async function topSemana(semana, quien) {
   for (const f of (data || [])) { if (vistos.has(f.quien)) continue; vistos.add(f.quien); lista.push(f); }
   const rank = quien ? lista.findIndex(f => f.quien === quien) + 1 : 0;
   return { top: lista.slice(0, 10).map(f => ({ name: f.nombre, score: f.puntaje })), rank: rank || null };
+}
+
+function semanaPasada() {
+  const d = new Date(semanaBogota() + 'T00:00:00Z');
+  d.setUTCDate(d.getUTCDate() - 7);
+  return d.toISOString().slice(0, 10);
+}
+// Revisa que el progreso que manda el juego tenga forma y valores razonables.
+function progresoValido(p) {
+  if (!p || typeof p !== 'object' || p.v !== 1) return null;
+  const txt = JSON.stringify(p);
+  if (txt.length > 20000) return null;
+  const m = num(p.m, -1), lvl = num(p.lvl, -1), xp = num(p.xp, -1);
+  if (m < 0 || m > 5000000 || lvl < 1 || lvl > 500 || xp < 0 || xp > 1e8) return null;
+  return JSON.parse(txt);
 }
 
 module.exports = async (req, res) => {
@@ -145,6 +164,43 @@ module.exports = async (req, res) => {
       }
       const r = await topSemana(semana, quien);
       return res.status(200).json({ success: true, top: r.top, rank: r.rank, semana });
+    }
+
+    if (action === 'battle_me' || action === 'battle_sync') {
+      const ses = verifyToken(tokenFromRequest(req));
+      if (!ses || !ses.ced) return res.status(200).json({ success: false, error: 'Inicia sesión en Mi Cuenta' });
+      const quien = jugador(req, ses);
+      if (action === 'battle_sync') {
+        const p = progresoValido((req.body || {}).progreso);
+        if (!p) return res.status(200).json({ success: false, error: 'Progreso no válido' });
+        const { error } = await supabase.from('milionari_battle_progreso').upsert({ quien, data: p, updated_at: new Date().toISOString() }, { onConflict: 'quien' });
+        if (error) throw error;
+        return res.status(200).json({ success: true });
+      }
+      const { data: fila } = await supabase.from('milionari_battle_progreso').select('data').eq('quien', quien).maybeSingle();
+      // Gorras registradas a su nombre: solo se manda la edición (MRK, BCR…) y un identificador sin el código real.
+      const { data: gs } = await supabase.from('nfc_codes').select('code').eq('owner_cedula', ses.ced).eq('activated', true).limit(50);
+      const gorras = (gs || []).map(g => ({ pre: String(g.code || '').slice(0, 3).toUpperCase(), code: crypto.createHash('sha256').update('gorra:' + g.code).digest('hex').slice(0, 16) }));
+      // Premio del ranking: top 3 de la semana pasada.
+      let premio = null;
+      const antes = semanaPasada();
+      const { data: ya } = await supabase.from('milionari_battle_codigos').select('code,puesto').eq('semana', antes).eq('quien', quien).maybeSingle();
+      if (ya) premio = { code: ya.code, puesto: ya.puesto, pct: 15 };
+      else {
+        const r = await topSemana(antes, quien);
+        if (r.rank && r.rank <= 3) {
+          const { data: libres } = await supabase.from('milionari_battle_codigos').select('code').is('entregado_at', null).limit(5);
+          for (const c of (libres || [])) {
+            const { data: tomado, error } = await supabase.from('milionari_battle_codigos')
+              .update({ entregado_at: new Date().toISOString(), quien, semana: antes, puesto: r.rank })
+              .eq('code', c.code).is('entregado_at', null).select('code');
+            if (error) break; // ya tenía uno de esa semana (índice único)
+            if (tomado && tomado.length) { premio = { code: tomado[0].code, puesto: r.rank, pct: 15 }; break; }
+          }
+          if (!premio) console.error('Battle: no quedan códigos de premio libres');
+        }
+      }
+      return res.status(200).json({ success: true, progreso: fila ? fila.data : null, gorras, premio });
     }
 
     if (action === 'ceo') {
